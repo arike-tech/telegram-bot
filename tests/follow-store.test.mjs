@@ -159,90 +159,6 @@ test('writes atomically via temp + rename', async () => {
   });
 });
 
-test('expires inactive follows after the configured TTL and keeps active ones', async () => {
-  await withTempDir(async (dir) => {
-    const { createFollowStore } = await importStore();
-    let clock = 1_000_000;
-    const store = createFollowStore({
-      filePath: pathJoin(dir, 'follows.json'),
-      inactivityTtlMs: 100,
-      now: () => clock,
-    });
-    await store.follow('chat:1', 'market:old');
-    await store.follow('chat:1', 'market:active');
-
-    clock += 60;
-    assert.strictEqual(await store.touch('chat:1', 'market:active'), true);
-
-    // At t+120: market:old (expires t+100) is pruned; market:active (expires t+160) survives.
-    clock += 60;
-    assert.deepStrictEqual(await store.list('chat:1'), ['market:active']);
-    assert.deepStrictEqual(await store.followersOf('market:old'), []);
-    assert.deepStrictEqual(await store.followersOf('market:active'), ['chat:1']);
-  });
-});
-
-test('boundary: follow exactly at expiry is pruned; one ms earlier is kept', async () => {
-  await withTempDir(async (dir) => {
-    const { createFollowStore } = await importStore();
-    let clock = 0;
-    const store = createFollowStore({
-      filePath: pathJoin(dir, 'follows.json'),
-      inactivityTtlMs: 50,
-      now: () => clock,
-    });
-    await store.follow('chat:1', 'market:edge');
-    clock = 49;
-    assert.deepStrictEqual(await store.list('chat:1'), ['market:edge']);
-    clock = 50;
-    assert.deepStrictEqual(await store.list('chat:1'), []);
-  });
-});
-
-test('touch returns false for unknown or expired follows and does not resurrect them', async () => {
-  await withTempDir(async (dir) => {
-    const { createFollowStore } = await importStore();
-    let clock = 0;
-    const store = createFollowStore({
-      filePath: pathJoin(dir, 'follows.json'),
-      inactivityTtlMs: 10,
-      now: () => clock,
-    });
-    assert.strictEqual(await store.touch('chat:1', 'market:none'), false);
-    await store.follow('chat:1', 'market:x');
-    clock = 20;
-    assert.strictEqual(await store.touch('chat:1', 'market:x'), false);
-    assert.deepStrictEqual(await store.list('chat:1'), []);
-  });
-});
-
-test('pruneExpiredFollows reports and persists removal without touching active follows', async () => {
-  await withTempDir(async (dir) => {
-    const { createFollowStore } = await importStore();
-    let clock = 0;
-    const filePath = pathJoin(dir, 'follows.json');
-    const store = createFollowStore({ filePath, inactivityTtlMs: 10, now: () => clock });
-    await store.follow('chat:1', 'market:a');
-    clock = 5;
-    await store.follow('chat:2', 'market:b');
-    clock = 12;
-    assert.strictEqual(await store.pruneExpiredFollows(), 1);
-    const reopened = createFollowStore({ filePath, inactivityTtlMs: 10, now: () => clock });
-    assert.deepStrictEqual(await reopened.list('chat:1'), []);
-    assert.deepStrictEqual(await reopened.list('chat:2'), ['market:b']);
-  });
-});
-
-test('rejects non-positive inactivity TTL', async () => {
-  await withTempDir(async (dir) => {
-    const { createFollowStore } = await importStore();
-    assert.throws(
-      () => createFollowStore({ filePath: pathJoin(dir, 'f.json'), inactivityTtlMs: 0 }),
-      { name: 'FollowStoreError' },
-    );
-  });
-});
-
 test('retains corrupt follow file bytes and throws redacted actionable error when quarantine rename fails', async () => {
   await withTempDir(async (dir) => {
     const { createFollowStore } = await importStore();
@@ -395,5 +311,153 @@ test('import rejects limit violations and malformed inputs atomically without pa
       { name: 'FollowStoreError' },
     );
     assert.deepStrictEqual(await store.list('chat:2'), []);
+  });
+});
+// ── #739 – noncanonical numeric identifier rejection ─────────────────────────
+
+test('parseRef accepts canonical unsigned integer ids', async () => {
+  const { parseRef } = await importStore();
+  const valid = [
+    'market:0',
+    'market:1',
+    'market:42',
+    'squad:0',
+    'squad:12345',
+    // 20-digit id (u64::MAX)
+    'market:18446744073709551615',
+    // non-numeric id (strkey / slug) is unrestricted
+    'market:CABC123',
+    'squad:abc-def',
+  ];
+  for (const ref of valid) {
+    assert.notStrictEqual(parseRef(ref), null, `ref ${JSON.stringify(ref)} should be accepted`);
+  }
+});
+
+test('parseRef rejects noncanonical numeric ids', async () => {
+  const { parseRef } = await importStore();
+  const invalid = [
+    // exponent notation
+    'market:1e5',
+    'squad:2E3',
+    'market:1.5e2',
+    // signed identifiers
+    'market:+42',
+    'squad:-1',
+    'market:-0',
+    // leading zeros
+    'market:01',
+    'squad:007',
+    'market:00',
+    // oversized decimal string (21 digits)
+    'market:999999999999999999999',
+    // decimal point
+    'market:3.14',
+    // hex prefix
+    'market:0x1A',
+  ];
+  for (const ref of invalid) {
+    assert.strictEqual(parseRef(ref), null, `ref ${JSON.stringify(ref)} should be rejected`);
+  }
+});
+
+test('follow rejects noncanonical numeric ref ids', async () => {
+  const { createFollowStore } = await importStore();
+  await withTempDir(async (dir) => {
+    const store = createFollowStore({ filePath: dir + '/follows.json' });
+    const bad = ['market:1e5', 'squad:+42', 'market:-1', 'market:01', 'market:999999999999999999999'];
+    for (const ref of bad) {
+      assert.throws(
+        () => store.follow('chat:1', ref),
+        { name: 'FollowStoreError' },
+        `follow with ${JSON.stringify(ref)} should throw FollowStoreError`,
+      );
+    }
+    // No side-effects from the rejected calls.
+    assert.deepStrictEqual(await store.list('chat:1'), []);
+  });
+});
+
+test('canonical numeric id "0" is not treated as leading-zero', async () => {
+  const { parseRef, createFollowStore } = await importStore();
+  assert.notStrictEqual(parseRef('market:0'), null);
+  assert.notStrictEqual(parseRef('squad:0'), null);
+  await withTempDir(async (dir) => {
+    const store = createFollowStore({ filePath: dir + '/follows.json' });
+    await store.follow('chat:1', 'market:0');
+    assert.deepStrictEqual(await store.list('chat:1'), ['market:0']);
+  });
+});
+// ── #742 – serialized follow-store mutations ──────────────────────────────────
+
+test('concurrent follow calls on the same ref are idempotent and preserve the set', async () => {
+  // Fire 10 concurrent follow() calls for the same ref. Because each is
+  // serialized through the mutex, the final set must contain exactly one
+  // entry, and the results must be: first true, then all false.
+  const { createFollowStore } = await importStore();
+  await withTempDir(async (dir) => {
+    const store = createFollowStore({ filePath: dir + '/follows.json' });
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () => store.follow('chat:1', 'market:42')),
+    );
+    assert.strictEqual(results.filter(Boolean).length, 1, 'exactly one follow should succeed');
+    assert.strictEqual(results.filter((r) => !r).length, 9, 'remaining nine should be no-ops');
+    assert.deepStrictEqual(await store.list('chat:1'), ['market:42']);
+  });
+});
+
+test('concurrent follow and unfollow operations preserve the expected final set', async () => {
+  // Add two refs sequentially, then concurrently follow a third ref and
+  // unfollow the first. The final set must be exactly ['market:b', 'market:c'].
+  const { createFollowStore } = await importStore();
+  await withTempDir(async (dir) => {
+    const store = createFollowStore({ filePath: dir + '/follows.json' });
+    await store.follow('chat:1', 'market:a');
+    await store.follow('chat:1', 'market:b');
+
+    // Race: unfollow 'a' while following 'c'.
+    await Promise.all([
+      store.unfollow('chat:1', 'market:a'),
+      store.follow('chat:1', 'market:c'),
+    ]);
+
+    assert.deepStrictEqual(await store.list('chat:1'), ['market:b', 'market:c']);
+  });
+});
+
+test('concurrent follow calls for distinct refs all land in the final set', async () => {
+  // 20 goroutine-style concurrent follows for 20 different refs.
+  // Every ref must appear exactly once in the final list.
+  const { createFollowStore } = await importStore();
+  await withTempDir(async (dir) => {
+    const store = createFollowStore({ filePath: dir + '/follows.json' });
+    const refs = Array.from({ length: 20 }, (_, i) => `market:${i + 1}`);
+    const results = await Promise.all(refs.map((ref) => store.follow('chat:1', ref)));
+    // All 20 must have returned true (new follow).
+    assert.ok(results.every(Boolean), 'all concurrent follows for distinct refs should succeed');
+    const finalList = await store.list('chat:1');
+    assert.strictEqual(finalList.length, 20, 'final list must contain all 20 refs');
+    for (const ref of refs) {
+      assert.ok(finalList.includes(ref), `${ref} must be in the final list`);
+    }
+  });
+});
+
+test('a rejected mutation does not block subsequent operations', async () => {
+  // If one operation rejects (e.g. cap exceeded), the mutex chain must
+  // recover and let the next operation proceed normally.
+  const { createFollowStore } = await importStore();
+  await withTempDir(async (dir) => {
+    const store = createFollowStore({
+      filePath: dir + '/follows.json',
+      maxFollowsPerChat: 1,
+    });
+    await store.follow('chat:1', 'market:a');
+    // This one rejects because the cap is reached.
+    await assert.rejects(() => store.follow('chat:1', 'market:b'), /per-chat follow limit reached/);
+    // The store must still be usable.
+    assert.deepStrictEqual(await store.list('chat:1'), ['market:a']);
+    await store.unfollow('chat:1', 'market:a');
+    assert.deepStrictEqual(await store.list('chat:1'), []);
   });
 });

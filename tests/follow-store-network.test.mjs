@@ -128,7 +128,9 @@ test("follow() on a mismatched network also throws", async () => {
     await a.follow("chat:1", "market:a");
 
     const b = createFollowStore({ filePath, network: TESTNET });
-    await assert.rejects(() => b.follow("chat:1", "market:b"),
+    // follow() reads inside the serialized mutation, so the mismatch rejects.
+    await assert.rejects(
+      () => b.follow("chat:1", "market:b"),
       (err) => err.name === "FollowStoreError" && /different network/.test(err.message),
     );
     // Original chat data must be untouched.

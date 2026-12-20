@@ -9,18 +9,10 @@ export interface Ref {
   id: string;
 }
 
-export interface FollowRecord {
-  lastActivityAt: number;
-  expiresAt: number;
-}
-
-/** Version 1 on-disk layout (legacy, no network identity). */
+/** Version 1 on-disk layout: no network identity. */
 interface StoreFileV1 {
   version: 1;
-  // chatId -> array of ref strings (e.g. "market:123")
   follows: Record<string, string[]>;
-  // chatId -> ref -> activity/expiry metadata
-  meta?: Record<string, Record<string, FollowRecord>>;
 }
 
 /** Version 2 on-disk layout: includes the Stellar network passphrase. */
@@ -28,7 +20,6 @@ interface StoreFileV2 {
   version: 2;
   network: string;
   follows: Record<string, string[]>;
-  meta?: Record<string, Record<string, FollowRecord>>;
 }
 
 /** Union of all recognised on-disk shapes. */
@@ -45,10 +36,6 @@ export const DEFAULT_MAX_PER_CHAT = 50;
  */
 
 export const DEFAULT_MAX_TOTAL = 5000;
-
-export const DIGEST_INTERVAL_MIN_SECONDS = 60;
-
-export const DIGEST_INTERVAL_MAX_SECONDS = 7 * 24 * 60 * 60;
 
 /** Version of the portable chat export format. */
 export const EXPORT_VERSION = 1;
@@ -67,6 +54,9 @@ export interface ChatExport {
   /** The ordered list of ref strings (e.g. `"market:abc"`). */
   refs: string[];
 }
+export const DIGEST_INTERVAL_MIN_SECONDS = 60;
+
+export const DIGEST_INTERVAL_MAX_SECONDS = 7 * 24 * 60 * 60;
 
 export class FollowStoreError extends Error {
   constructor(message: string) {
@@ -101,9 +91,10 @@ export interface FollowStoreFs {
  * via `fs/promises`, so concurrent callers observe a consistent total order and
  * never leave a partially written store file.
  *
- * `inactivityTtlMs`, when set, expires a follow once it has gone `inactivityTtlMs`
- * without activity. Activity is recorded on `follow()` and via `touch()`. Expired
- * follows are pruned on read; active follows are never removed by pruning.
+ * When `network` is supplied, the store records it in every new file (version 2)
+ * and refuses to open an existing file that was written for a different network.
+ * An existing version-1 file (no network) must be migrated explicitly via
+ * {@link FollowStore.migrateToNetwork} before the network check can be enforced.
  */
 export interface FollowStoreOptions {
   filePath: string;
@@ -112,8 +103,18 @@ export interface FollowStoreOptions {
   // Aliases for API compatibility.
   maxFollowsPerChat?: number;
   maxTotalEntries?: number;
-  inactivityTtlMs?: number;
-  network?: string;
+  /**
+   * Stellar network passphrase (or any stable network identifier) that this
+   * store is bound to. When set:
+   * - new files are written at version 2 with this value
+   * - existing version-2 files must carry the same value or the store throws
+   * - existing version-1 files (no network field) trigger a `FollowStoreError`
+   *   until `migrateToNetwork()` is called
+   *
+   * When absent, the store operates without network enforcement (backwards
+   * compatible with callers that do not have a passphrase available).
+   */
+  network?: string | undefined;
   fs?: Partial<FollowStoreFs>;
   now?: () => number;
 }
@@ -171,98 +172,71 @@ export function formatRef(kind: RefKind, id: string): string {
 
 function emptyStore(network?: string): StoreFile {
   if (network !== undefined) {
-    return { version: 2, network, follows: {}, meta: {} };
+    return { version: 2, network, follows: {} };
   }
-  return { version: 1, follows: {}, meta: {} };
+  return { version: 1, follows: {} };
 }
 
-function normalizeRefList(chatId: string, list: unknown, field: string): string[] {
-  if (!Array.isArray(list)) {
-    throw new FollowStoreError(`${field}[${chatId}] is not an array`);
+function validateFollows(
+  follows: unknown,
+  context: string,
+): Record<string, string[]> {
+  if (!isPlainObject(follows)) {
+    throw new FollowStoreError(`${context} follows is not an object`);
   }
-  const out: string[] = [];
+  const result: Record<string, string[]> = {};
+  for (const [chatId, list] of Object.entries(follows as Record<string, unknown>)) {
+    result[chatId] = normalizeRefList(chatId, list, "follows");
+  }
+  return result;
+}
+
+function normalizeRefList(chatId: string, list: unknown, context: string): string[] {
+  if (!Array.isArray(list)) {
+    throw new FollowStoreError(`${context}[${chatId}] is not an array`);
+  }
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
   for (const entry of list) {
     if (typeof entry !== "string" || parseRef(entry) === null) {
-      throw new FollowStoreError(`invalid ref in ${field} for ${chatId}: ${String(entry)}`);
+      throw new FollowStoreError(`invalid ref in ${context}[${chatId}]`);
     }
-    if (!out.includes(entry)) out.push(entry);
-  }
-  return out;
-}
-
-function validateMeta(
-  raw: unknown,
-  follows: Record<string, string[]>,
-): Record<string, Record<string, FollowRecord>> {
-  const meta: Record<string, Record<string, FollowRecord>> = {};
-  if (raw === undefined) return meta;
-  if (!isPlainObject(raw)) {
-    throw new FollowStoreError("meta is not an object");
-  }
-  for (const [chatId, byRef] of Object.entries(raw)) {
-    if (!isPlainObject(byRef)) {
-      throw new FollowStoreError(`meta[${chatId}] is not an object`);
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      cleaned.push(entry);
     }
-    const out: Record<string, FollowRecord> = {};
-    for (const [ref, rec] of Object.entries(byRef)) {
-      if (
-        !isPlainObject(rec) ||
-        typeof rec.lastActivityAt !== "number" ||
-        typeof rec.expiresAt !== "number" ||
-        !Number.isFinite(rec.lastActivityAt) ||
-        !Number.isFinite(rec.expiresAt)
-      ) {
-        throw new FollowStoreError(`invalid meta record for ${chatId}/${ref}`);
-      }
-      out[ref] = { lastActivityAt: rec.lastActivityAt, expiresAt: rec.expiresAt };
-    }
-    if (Object.keys(out).length > 0) meta[chatId] = out;
   }
-  // Drop metadata for refs that are no longer followed.
-  for (const chatId of Object.keys(meta)) {
-    const list = follows[chatId] ?? [];
-    for (const ref of Object.keys(meta[chatId] ?? {})) {
-      if (!list.includes(ref)) delete meta[chatId]?.[ref];
-    }
-    if (meta[chatId] && Object.keys(meta[chatId]).length === 0) delete meta[chatId];
-  }
-  return meta;
+  return cleaned;
 }
 
 function validateStoreFile(data: unknown): StoreFile {
   if (!isPlainObject(data)) {
     throw new FollowStoreError("store file is not an object");
   }
-  if (data.version !== 1 && data.version !== 2) {
-    throw new FollowStoreError(`unsupported store version: ${String(data.version)}`);
+  const version = data.version;
+  if (version === 1) {
+    const follows = validateFollows(data.follows, "");
+    return { version: 1, follows };
   }
-  if (!isPlainObject(data.follows)) {
-    throw new FollowStoreError("follows is not an object");
-  }
-  const follows: Record<string, string[]> = {};
-  for (const [chatId, list] of Object.entries(data.follows as Record<string, unknown>)) {
-    follows[chatId] = normalizeRefList(chatId, list, "follows");
-  }
-  const meta = validateMeta(data.meta, follows);
-  if (data.version === 2) {
-    if (typeof data.network !== "string" || data.network.length === 0) {
-      throw new FollowStoreError("store version 2 is missing network");
+  if (version === 2) {
+    if (typeof data.network !== "string" || data.network.trim() === "") {
+      throw new FollowStoreError("store file version 2 is missing a valid network field");
     }
-    return { version: 2, network: data.network, follows, meta };
+    const follows = validateFollows(data.follows, "");
+    return { version: 2, network: data.network as string, follows };
   }
-  return { version: 1, follows, meta };
+  throw new FollowStoreError(`unsupported store version: ${String(version)}`);
 }
 
-// One serialization tail per resolved path, so concurrent store instances,
-// writes, and reads against the same file cannot interleave.
+// One serialization tail per resolved path, so concurrent store instances
+// against the same file cannot interleave their read-modify-write cycles.
 const pathQueues = new Map<string, Promise<void>>();
 
 export class FollowStore {
   private readonly filePath: string;
   private readonly maxPerChat: number;
   private readonly maxTotal: number;
-  private readonly inactivityTtlMs: number | undefined;
-  private network: string | undefined;
+  private readonly network: string | undefined;
   private readonly readFile: NonNullable<FollowStoreFs["readFile"]>;
   private readonly writeFile: NonNullable<FollowStoreFs["writeFile"]>;
   private readonly rename: NonNullable<FollowStoreFs["rename"]>;
@@ -275,13 +249,6 @@ export class FollowStore {
     this.maxPerChat =
       options.maxPerChat ?? options.maxFollowsPerChat ?? DEFAULT_MAX_PER_CHAT;
     this.maxTotal = options.maxTotal ?? options.maxTotalEntries ?? DEFAULT_MAX_TOTAL;
-    if (
-      options.inactivityTtlMs !== undefined &&
-      (!Number.isFinite(options.inactivityTtlMs) || options.inactivityTtlMs <= 0)
-    ) {
-      throw new FollowStoreError("inactivityTtlMs must be a positive finite number");
-    }
-    this.inactivityTtlMs = options.inactivityTtlMs;
     this.network = options.network;
     const injected = options.fs;
     this.readFile =
@@ -312,7 +279,8 @@ export class FollowStore {
   /**
    * Append `fn` to the per-path serialization chain and return a Promise that
    * resolves (or rejects) with its result. Only one `fn` runs at a time for a
-   * given store file, so concurrent read-modify-write cycles cannot race.
+   * given store file, so concurrent read-modify-write cycles cannot race and
+   * the chain never stalls on a rejection.
    */
   private _serialize<T>(fn: () => Promise<T> | T): Promise<T> {
     const key = path.resolve(this.filePath);
@@ -344,8 +312,7 @@ export class FollowStore {
     }
   }
 
-  /** Load and validate the store file, quarantining corrupt data. No network check. */
-  private async load(): Promise<StoreFile> {
+  private async read(): Promise<StoreFile> {
     if (!fs.existsSync(this.filePath)) {
       return emptyStore(this.network);
     }
@@ -366,18 +333,15 @@ export class FollowStore {
       await this.quarantineFile(redactError(err));
       return emptyStore(this.network);
     }
+    let data: StoreFile;
     try {
-      return validateStoreFile(parsed);
+      data = validateStoreFile(parsed);
     } catch (err) {
       await this.quarantineFile(redactError(err));
       return emptyStore(this.network);
     }
-  }
 
-  private async read(): Promise<StoreFile> {
-    const data = await this.load();
-
-    // ── Network enforcement ───────────────────────────────────────────────────
+    // ── Network enforcement ───────────────────────────────────────────────
     if (this.network !== undefined) {
       if (data.version === 1) {
         // Version-1 files predate network identity. Refuse to use them until
@@ -417,84 +381,96 @@ export class FollowStore {
     }
   }
 
-  /**
-   * Removes follows whose expiry has passed. Active follows are kept. Returns
-   * the number of pruned entries. No-op when no inactivity TTL is configured.
-   */
-  private pruneExpired(data: StoreFile): number {
-    if (this.inactivityTtlMs === undefined) return 0;
-    const cutoff = this.now();
-    const meta = data.meta ?? {};
-    let pruned = 0;
-    for (const chatId of Object.keys(data.follows)) {
-      const list = data.follows[chatId] ?? [];
-      const kept: string[] = [];
-      for (const ref of list) {
-        const rec = meta[chatId]?.[ref];
-        if (rec && rec.expiresAt <= cutoff) {
-          pruned += 1;
-          if (meta[chatId]) delete meta[chatId][ref];
-          continue;
-        }
-        kept.push(ref);
-      }
-      if (kept.length === 0) {
-        delete data.follows[chatId];
-        delete meta[chatId];
-      } else {
-        data.follows[chatId] = kept;
-        if (meta[chatId] && Object.keys(meta[chatId]).length === 0) delete meta[chatId];
-      }
-    }
-    data.meta = meta;
-    return pruned;
-  }
-
-  private touchRecord(data: StoreFile, chatId: string, ref: string): void {
-    if (this.inactivityTtlMs === undefined) return;
-    const at = this.now();
-    data.meta ??= {};
-    data.meta[chatId] ??= {};
-    data.meta[chatId][ref] = {
-      lastActivityAt: at,
-      expiresAt: at + this.inactivityTtlMs,
-    };
-  }
-
   private totalCount(data: StoreFile): number {
     let total = 0;
     for (const list of Object.values(data.follows)) total += list.length;
     return total;
   }
 
-  private assertChatId(chatId: string): void {
-    if (typeof chatId !== "string" || chatId.length === 0) {
-      throw new FollowStoreError("chatId must be a non-empty string");
+  /**
+   * Explicitly migrate a version-1 (network-less) store file to version 2 by
+   * binding it to `network`. Throws when:
+   * - the file does not exist (nothing to migrate)
+   * - the file is already at version 2 (no migration needed)
+   * - `network` is empty
+   *
+   * This is a one-way, non-destructive operation: the existing follows are
+   * preserved and the network field is added atomically.
+   */
+  migrateToNetwork(network: string): Promise<void> {
+    if (typeof network !== "string" || network.trim() === "") {
+      throw new FollowStoreError("network must be a non-empty string");
     }
-  }
+    return this._serialize(async () => {
+      if (!fs.existsSync(this.filePath)) {
+        throw new FollowStoreError(
+          `cannot migrate: follow store at ${redactText(this.filePath)} does not exist`,
+        );
+      }
 
-  private assertRef(ref: string): void {
-    if (parseRef(ref) === null) {
-      throw new FollowStoreError(`invalid ref: ${ref}`);
-    }
+      let raw: string;
+      try {
+        raw = await this.readFile(this.filePath, "utf8");
+      } catch (err) {
+        throw new FollowStoreError(
+          `cannot migrate: failed to read ${redactText(this.filePath)}: ${redactError(err)}`,
+        );
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        throw new FollowStoreError(
+          `cannot migrate: ${redactText(this.filePath)} is not valid JSON: ${redactError(err)}`,
+        );
+      }
+
+      let data: StoreFile;
+      try {
+        data = validateStoreFile(parsed);
+      } catch (err) {
+        throw new FollowStoreError(
+          `cannot migrate: ${redactText(this.filePath)} has an invalid structure: ${redactError(err)}`,
+        );
+      }
+
+      if (data.version !== 1) {
+        throw new FollowStoreError(
+          `cannot migrate: follow store at ${redactText(this.filePath)} is already at version ${data.version}`,
+        );
+      }
+
+      const migrated: StoreFileV2 = {
+        version: 2,
+        network,
+        follows: data.follows,
+      };
+      await this.write(migrated);
+    });
   }
 
   /**
-   * Add `ref` to `chatId`. Argument validation is synchronous; the read-modify-
-   * write is serialized and awaited, returning a Promise that resolves to `true`
-   * when added or `false` when already followed.
+   * Add `ref` to `chatId`'s follow list.
+   *
+   * Argument validation is synchronous and throws `FollowStoreError` before
+   * the returned Promise is created. The read-modify-write is serialized per
+   * resolved path so concurrent calls never overwrite each other.
+   *
+   * @returns A Promise that resolves to `true` when the ref was added, or
+   *   `false` when it was already present (idempotent).
    */
   follow(chatId: string, ref: string): Promise<boolean> {
-    this.assertChatId(chatId);
-    this.assertRef(ref);
+    if (typeof chatId !== "string" || chatId.length === 0) {
+      throw new FollowStoreError("chatId must be a non-empty string");
+    }
+    if (parseRef(ref) === null) {
+      throw new FollowStoreError(`invalid ref: ${ref}`);
+    }
     return this._serialize(async () => {
       const data = await this.read();
       const existing = data.follows[chatId] ?? [];
       if (existing.includes(ref)) {
-        if (this.inactivityTtlMs !== undefined) {
-          this.touchRecord(data, chatId, ref);
-          await this.write(data);
-        }
         return false;
       }
       if (existing.length >= this.maxPerChat) {
@@ -504,7 +480,6 @@ export class FollowStore {
         throw new FollowStoreError(`total follow limit reached (${this.maxTotal})`);
       }
       data.follows[chatId] = [...existing, ref];
-      this.touchRecord(data, chatId, ref);
       await this.write(data);
       return true;
     });
@@ -520,8 +495,12 @@ export class FollowStore {
    *   `false` when it was not present.
    */
   unfollow(chatId: string, ref: string): Promise<boolean> {
-    this.assertChatId(chatId);
-    this.assertRef(ref);
+    if (typeof chatId !== "string" || chatId.length === 0) {
+      throw new FollowStoreError("chatId must be a non-empty string");
+    }
+    if (parseRef(ref) === null) {
+      throw new FollowStoreError(`invalid ref: ${ref}`);
+    }
     return this._serialize(async () => {
       const data = await this.read();
       const existing = data.follows[chatId];
@@ -531,10 +510,8 @@ export class FollowStore {
       const next = existing.filter((entry) => entry !== ref);
       if (next.length === 0) {
         delete data.follows[chatId];
-        if (data.meta) delete data.meta[chatId];
       } else {
         data.follows[chatId] = next;
-        if (data.meta?.[chatId]) delete data.meta[chatId][ref];
       }
       await this.write(data);
       return true;
@@ -543,10 +520,11 @@ export class FollowStore {
 
   /** Return a snapshot of `chatId`'s follow list. */
   list(chatId: string): Promise<string[]> {
-    this.assertChatId(chatId);
+    if (typeof chatId !== "string" || chatId.length === 0) {
+      throw new FollowStoreError("chatId must be a non-empty string");
+    }
     return this._serialize(async () => {
       const data = await this.read();
-      if (this.pruneExpired(data) > 0) await this.write(data);
       return [...(data.follows[chatId] ?? [])];
     });
   }
@@ -562,8 +540,16 @@ export class FollowStore {
     }
     let rawFollows: Record<string, unknown>;
     if ("version" in source && "follows" in source && typeof source.version === "number") {
+      // Version 1 (no network) and version 2 (network-bound) share the follows shape.
       if (source.version !== 1 && source.version !== STORE_VERSION) {
         throw new FollowStoreError(`unsupported store version: ${String(source.version)}`);
+      }
+      if (
+        source.version === STORE_VERSION &&
+        this.network !== undefined &&
+        (source as { network?: unknown }).network !== this.network
+      ) {
+        throw new FollowStoreError("import payload is bound to a different network");
       }
       if (!isPlainObject(source.follows)) {
         throw new FollowStoreError("follows is not an object");
@@ -579,80 +565,52 @@ export class FollowStore {
         throw new FollowStoreError("chatId must be a non-empty string");
       }
       const refs = normalizeRefList(chatId, list, "import");
-      normalized.set(chatId, {
-        rawCount: Array.isArray(list) ? list.length : 0,
-        refs,
-      });
+      normalized.set(chatId, { rawCount: (list as unknown[]).length, refs });
     }
 
     return this._serialize(async () => {
       const data = await this.read();
-      const pruned = this.pruneExpired(data);
-      let added = 0;
-      let dirty = pruned > 0;
-      for (const [chatId, { refs }] of normalized) {
+      let totalNew = 0;
+      let skipped = 0;
+      const pending: Array<{ chatId: string; toAdd: string[] }> = [];
+
+      for (const [chatId, { rawCount, refs }] of normalized) {
         const existing = data.follows[chatId] ?? [];
-        const newRefs = refs.filter((ref) => !existing.includes(ref));
-        if (existing.length + newRefs.length > this.maxPerChat) {
+        const existingSet = new Set(existing);
+        const toAdd = refs.filter((ref) => !existingSet.has(ref));
+        skipped += rawCount - toAdd.length;
+
+        if (existing.length + toAdd.length > this.maxPerChat) {
           throw new FollowStoreError(`per-chat follow limit reached (${this.maxPerChat})`);
         }
-        if (this.totalCount(data) + newRefs.length > this.maxTotal) {
-          throw new FollowStoreError(`total follow limit reached (${this.maxTotal})`);
-        }
-        for (const ref of refs) {
-          if (existing.includes(ref) && this.inactivityTtlMs !== undefined) {
-            this.touchRecord(data, chatId, ref);
-            dirty = true;
-          }
-        }
-        if (newRefs.length > 0) {
-          data.follows[chatId] = [...existing, ...newRefs];
-          for (const ref of newRefs) this.touchRecord(data, chatId, ref);
-          added += newRefs.length;
-          dirty = true;
+        totalNew += toAdd.length;
+        if (toAdd.length > 0) {
+          pending.push({ chatId, toAdd });
         }
       }
-      if (dirty) await this.write(data);
-      const totalRaw = [...normalized.values()].reduce((sum, item) => sum + item.rawCount, 0);
-      return { added, skipped: totalRaw - added };
-    });
-  }
 
-  /**
-   * Records activity for an existing follow, extending its expiry. Resolves to
-   * false if the follow does not exist (or has already expired).
-   */
-  touch(chatId: string, ref: string): Promise<boolean> {
-    this.assertChatId(chatId);
-    this.assertRef(ref);
-    return this._serialize(async () => {
-      const data = await this.read();
-      const pruned = this.pruneExpired(data);
-      if (!(data.follows[chatId] ?? []).includes(ref)) {
-        if (pruned > 0) await this.write(data);
-        return false;
+      if (this.totalCount(data) + totalNew > this.maxTotal) {
+        throw new FollowStoreError(`total follow limit reached (${this.maxTotal})`);
       }
-      this.touchRecord(data, chatId, ref);
-      await this.write(data);
-      return true;
+
+      if (totalNew > 0) {
+        for (const { chatId, toAdd } of pending) {
+          data.follows[chatId] = [...(data.follows[chatId] ?? []), ...toAdd];
+        }
+        await this.write(data);
+      }
+
+      return { added: totalNew, skipped };
     });
   }
 
-  /** Prunes expired follows and persists the result. Returns pruned count. */
-  pruneExpiredFollows(): Promise<number> {
-    return this._serialize(async () => {
-      const data = await this.read();
-      const pruned = this.pruneExpired(data);
-      if (pruned > 0) await this.write(data);
-      return pruned;
-    });
-  }
-
+  /** Return all chat IDs that follow `ref`. */
   followersOf(ref: string): Promise<string[]> {
-    this.assertRef(ref);
+    if (parseRef(ref) === null) {
+      throw new FollowStoreError(`invalid ref: ${ref}`);
+    }
     return this._serialize(async () => {
       const data = await this.read();
-      if (this.pruneExpired(data) > 0) await this.write(data);
       const result: string[] = [];
       for (const [chatId, list] of Object.entries(data.follows)) {
         if (list.includes(ref)) result.push(chatId);
@@ -661,9 +619,18 @@ export class FollowStore {
     });
   }
 
-  /** Return a portable, chat-scoped snapshot of one chat's follows. */
+  /**
+   * Export a versioned snapshot of one chat's follows.
+   *
+   * The returned object is JSON-serialisable and self-describing: it carries
+   * the export version, the chat id, and the ordered ref list. No other chat's
+   * data is included. Returns an export with an empty `refs` array when the
+   * chat has no follows (not an error).
+   */
   exportChat(chatId: string): Promise<ChatExport> {
-    this.assertChatId(chatId);
+    if (typeof chatId !== "string" || chatId.length === 0) {
+      throw new FollowStoreError("chatId must be a non-empty string");
+    }
     return this._serialize(async () => {
       const data = await this.read();
       return {
@@ -698,8 +665,12 @@ export class FollowStore {
       throw new FollowStoreError("chatId must be a non-empty string");
     }
 
-    // ── Validate the export object ────────────────────────────────────────────
-    if (exported === null || typeof exported !== "object" || Array.isArray(exported)) {
+    // ── Validate the export object ────────────────────────────────────────
+    if (
+      exported === null ||
+      typeof exported !== "object" ||
+      Array.isArray(exported)
+    ) {
       throw new FollowStoreError("exported data must be a plain object");
     }
     const exp = exported as Record<string, unknown>;
@@ -714,7 +685,7 @@ export class FollowStore {
       throw new FollowStoreError("exported data is missing a valid chatId");
     }
 
-    // ── Chat-boundary check ───────────────────────────────────────────────────
+    // ── Chat-boundary check ───────────────────────────────────────────────
     if (exp.chatId !== chatId) {
       throw new FollowStoreError(
         `export belongs to chat ${exp.chatId} but import target is chat ${chatId}; ` +
@@ -738,7 +709,7 @@ export class FollowStore {
       }
     }
 
-    // ── Quota checks (atomic: fail before any write) ──────────────────────────
+    // ── Quota checks (atomic: fail before any write) ──────────────────────
     if (refs.length > this.maxPerChat) {
       throw new FollowStoreError(
         `import would exceed the per-chat follow limit (${refs.length} > ${this.maxPerChat})`,
@@ -755,51 +726,14 @@ export class FollowStore {
         );
       }
 
-      // ── Atomic replace ──────────────────────────────────────────────────────
+      // ── Atomic replace ──────────────────────────────────────────────────
       if (refs.length === 0) {
         delete data.follows[chatId];
-        if (data.meta) delete data.meta[chatId];
       } else {
         data.follows[chatId] = refs;
-        if (data.meta?.[chatId]) {
-          for (const ref of Object.keys(data.meta[chatId])) {
-            if (!refs.includes(ref)) delete data.meta[chatId][ref];
-          }
-        }
       }
       await this.write(data);
       return refs.length;
-    });
-  }
-
-  /**
-   * Upgrade a version-1 store file to version 2 bound to `network`, preserving
-   * every follow and metadata entry.
-   */
-  migrateToNetwork(network: string): Promise<void> {
-    if (typeof network !== "string" || network.length === 0) {
-      throw new FollowStoreError("network must be a non-empty string");
-    }
-    return this._serialize(async () => {
-      if (!fs.existsSync(this.filePath)) {
-        throw new FollowStoreError(
-          `follow store at ${redactText(this.filePath)} does not exist; cannot migrate`,
-        );
-      }
-      const data = await this.load();
-      if (data.version === 2) {
-        throw new FollowStoreError(
-          `follow store at ${redactText(this.filePath)} is already at version 2`,
-        );
-      }
-      const migrated: StoreFile = {
-        version: 2,
-        network,
-        follows: data.follows,
-        meta: data.meta,
-      };
-      this.network = network;
-      await this.write(migrated);
     });
   }
 }
